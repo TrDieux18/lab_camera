@@ -1,4 +1,4 @@
-# Lab Camera (Meme Reaction Virtual Camera)
+# Lab Camera (Meme Reaction Virtual Camera):  https://github.com/TrDieux18/lab_camera.git
 
 Ứng dụng nhận diện cử chỉ cơ thể, bàn tay và biểu cảm khuôn mặt theo thời gian thực để dán đè (overlay) các ảnh meme/GIF tương ứng lên mặt bạn trên camera (Zoom, Google Meet, OBS...).
 
