@@ -28,6 +28,7 @@ from mediapipe.tasks.python import vision
 
 POSES = ["time_out", "heart", "cover_nose", "crashing_out", "dance", "nose_closed", "flirty", "hand_up",
          "tongue_out", "open_mouth", "disgusted", "talking_to_wall", "suspicious", "spin"]
+EMOTION_POSES = ["happy", "angry", "sleepy", "surprised", "sad", "wink"]
 TEST_KEYS = "1234567890-=[]"
 
 FACE_SCALE = 2.0
@@ -35,6 +36,7 @@ HOLD_FRAMES = 10
 ARM = {
     "spin": 15, "suspicious": 8, "talking_to_wall": 6, "dance": 6, "crashing_out": 4,
     "open_mouth": 1, "tongue_out": 5, "disgusted": 5,
+    "happy": 3, "angry": 3, "sleepy": 12, "surprised": 3, "sad": 4, "wink": 4,
 }
 
 Z = dict(
@@ -44,6 +46,13 @@ Z = dict(
     sneer=4.5,
     disgust=14.0,
     squint=4.0,
+    smile=4.0,
+    brow_down=4.0,
+    angry=12.0,
+    sleepy=3.0,
+    eye_wide=4.0,
+    frown=4.0,
+    sad=10.0,
 )
 Z_CAP = 8.0
 FLOOR = dict(
@@ -52,6 +61,11 @@ FLOOR = dict(
     tongue_jaw=0.18,
     sneer=0.06,
     squint=0.18,
+    smile=0.25,
+    brow_down=0.18,
+    sleepy=0.55,
+    eye_wide=0.22,
+    frown=0.16,
 )
 T = dict(
     tongue=0.5,
@@ -73,6 +87,9 @@ GENERIC_MEAN = {
     "eyeBlinkLeft": 0.10, "eyeBlinkRight": 0.10, "noseSneerLeft": 0.03, "noseSneerRight": 0.03,
     "browDownLeft": 0.06, "browDownRight": 0.06, "mouthFrownLeft": 0.05, "mouthFrownRight": 0.05,
     "mouthUpperUpLeft": 0.05, "mouthUpperUpRight": 0.05,
+    "mouthSmileLeft": 0.03, "mouthSmileRight": 0.03,
+    "mouthPressLeft": 0.03, "mouthPressRight": 0.03,
+    "browInnerUp": 0.08, "eyeWideLeft": 0.02, "eyeWideRight": 0.02,
 }
 
 INNER_LIPS = [78, 95, 88, 178, 87, 14, 317, 402, 318, 324, 308, 415, 310, 311, 312, 13, 82, 81, 80, 191]
@@ -165,8 +182,13 @@ class Baseline:
         """pt: adaptive online calibration: gently nudge baseline to current calm face (EMA)."""
         if self.generic or face is None:
             return
-        # Only adapt when face is relaxed (not talking, smiling, or mid-expression)
-        if face.b("jawOpen") > 0.12 or max(face.b("noseSneerLeft"), face.b("noseSneerRight")) > 0.08:
+        # Only adapt when face is relaxed (not talking, smiling, angry, sad, sleepy, or mid-expression)
+        if (face.b("jawOpen") > 0.12
+                or max(face.b("noseSneerLeft"), face.b("noseSneerRight")) > 0.08
+                or max(face.b("mouthSmileLeft"), face.b("mouthSmileRight")) > 0.15
+                or max(face.b("browDownLeft"), face.b("browDownRight")) > 0.12
+                or max(face.b("mouthFrownLeft"), face.b("mouthFrownRight")) > 0.10
+                or max(face.b("eyeBlinkLeft"), face.b("eyeBlinkRight")) > 0.45):
             return
         for name, v in face.bs.items():
             if name in self.mean:
@@ -496,16 +518,27 @@ def measure(face, base):
     """Every expression channel, raw and in sigma above your own neutral."""
     zpair = lambda n: (base.z(n + "Left", face.b(n + "Left")) + base.z(n + "Right", face.b(n + "Right"))) / 2
     pair = lambda n: (face.b(n + "Left") + face.b(n + "Right")) / 2
+    bl, br = face.b("eyeBlinkLeft"), face.b("eyeBlinkRight")
     m = {
         "jaw": face.b("jawOpen"), "z_jaw": base.z("jawOpen", face.b("jawOpen")),
         "sneer": pair("noseSneer"), "z_sneer": zpair("noseSneer"),
-        "z_brow": zpair("browDown"), "z_frown": zpair("mouthFrown"), "z_lip": zpair("mouthUpperUp"),
+        "brow": pair("browDown"), "z_brow": zpair("browDown"),
+        "frown": pair("mouthFrown"), "z_frown": zpair("mouthFrown"), "z_lip": zpair("mouthUpperUp"),
+        "brow_up": face.b("browInnerUp"), "z_brow_up": base.z("browInnerUp", face.b("browInnerUp")),
+        "eye_wide": pair("eyeWide"), "z_eye_wide": zpair("eyeWide"),
+        "blink_l": bl, "blink_r": br,
+        "blink_min": min(bl, br), "blink_max": max(bl, br), "blink_diff": abs(bl - br),
+        "z_blink_min": min(base.z("eyeBlinkLeft", bl), base.z("eyeBlinkRight", br)),
+        "smile": pair("mouthSmile"), "z_smile": zpair("mouthSmile"),
+        "press": pair("mouthPress"), "z_press": zpair("mouthPress"),
         "squint": max(pair("eyeSquint"), pair("eyeBlink")),
         "z_squint": max(zpair("eyeSquint"), zpair("eyeBlink")),
         "turn": abs(face.turn_signed - base.neutral_turn),
     }
     cap = lambda v: min(v, Z_CAP)
     m["z_disgust"] = 2 * cap(m["z_sneer"]) + cap(m["z_brow"]) + cap(m["z_frown"]) + cap(m["z_lip"])
+    m["z_angry"] = 2 * cap(m["z_brow"]) + cap(m["z_sneer"]) + cap(m["z_frown"]) + cap(m["z_press"])
+    m["z_sad"] = 2 * cap(m["z_frown"]) + cap(m["z_brow_up"])
     return m
 
 
@@ -568,6 +601,33 @@ def decide(face, hands, body, tongue, gesture, m):
     return None, d
 
 
+def decide_emotion(face, m):
+    """Classify 6 emotions (happy, angry, sleepy, surprised, sad, wink) from calibrated blendshapes."""
+    if face is None:
+        return None, {"mode": "emotion"}
+    d = dict(m, mode="emotion")
+    if m["blink_min"] >= FLOOR["sleepy"] and m["z_blink_min"] >= Z["sleepy"]:
+        return "sleepy", d
+    is_happy = over("smile", m, "z_smile", "smile")
+    if over("eye_wide", m, "z_eye_wide", "eye_wide") or (over("jaw_open", m, "z_jaw", "jaw") and m["smile"] < 0.35):
+        return "surprised", d
+    if m["blink_max"] >= 0.55 and m["blink_min"] < 0.32 and m["blink_diff"] >= 0.32:
+        return "wink", d
+    if (not is_happy) and (
+        over("brow_down", m, "z_brow", "brow")
+        or (m["z_angry"] >= Z["angry"] and (m["brow"] >= 0.10 or m["sneer"] >= 0.08))
+    ):
+        return "angry", d
+    if (not is_happy) and (
+        over("frown", m, "z_frown", "frown")
+        or (m["z_sad"] >= Z["sad"] and m["frown"] >= 0.10 and m["brow_up"] >= 0.18)
+    ):
+        return "sad", d
+    if is_happy:
+        return "happy", d
+    return None, d
+
+
 def draw_hud(img, shown, raw, d, face, hands, body, base):
     if face:
         x0, y0, x1, y1 = face.box
@@ -578,25 +638,39 @@ def draw_hud(img, shown, raw, d, face, hands, body, base):
         for pt in np.vstack([body.shoulders, body.elbows]):
             cv2.circle(img, (int(pt[0]), int(pt[1])), 6, (255, 120, 0), -1)
     g = d.get
-    status_line = (
-        f"MODE: Machine Learning  [Pred: {g('ml', '-')}  Conf: {g('conf', '-')}]"
-        if "ml" in d else
-        (f"jaw {g('jaw', 0):.2f} = {g('z_jaw', 0):+.1f}s/{Z['jaw_open']:.0f}   "
-         f"squint {g('squint', 0):.2f} = {g('z_squint', 0):+.1f}s/{Z['squint']:.0f}   "
-         f"tongue {g('tongue', 0):.2f}   turn {g('turn', 0):.2f}   gesture {g('gesture', 0):.3f}")
+    cal_line = (
+        ("NOT CALIBRATED - generic baseline, everything is harder to trigger. press 'c'"
+         if base.generic else
+         f"calibrated {base.made} on {base.samples} frames [adaptive auto-learning]"),
+        (0, 140, 255) if base.generic else (200, 200, 200),
     )
-    lines = [
-        (f"showing: {shown or '-'}   raw: {raw or '-'}   hands: {g('hands', 0)}"
-         f"   elbows up: {'Y' if g('elbows_up') else 'n'}", (0, 255, 0)),
-        (status_line, (0, 255, 255) if "ml" in d else (0, 255, 0)),
-        (f"disgust {g('z_disgust', 0):+.1f}s/{Z['disgust']:.0f} = 2x sneer {g('z_sneer', 0):+.1f} "
-         f"+ brow {g('z_brow', 0):+.1f} + frown {g('z_frown', 0):+.1f} + lip {g('z_lip', 0):+.1f}", (0, 255, 0)),
-        (("NOT CALIBRATED - generic baseline, everything is harder to trigger. press 'c'"
-          if base.generic else
-          f"calibrated {base.made} on {base.samples} frames [adaptive auto-learning]"),
-         (0, 140, 255) if base.generic else (200, 200, 200)),
-        ("keys: q quit  d hud  c recalibrate  1-9 0 - = [ ] test poses", (0, 255, 0)),
-    ]
+    if g("mode") == "emotion":
+        lines = [
+            (f"showing: {shown or '-'}   raw: {raw or '-'}   [MODE: Emotion (6 expressions)]", (0, 255, 0)),
+            (f"smile {g('smile', 0):.2f} ({g('z_smile', 0):+.1f}s)   brow {g('brow', 0):.2f} ({g('z_brow', 0):+.1f}s)   "
+             f"angry {g('z_angry', 0):+.1f}s/{Z['angry']:.0f}   blink {g('blink_min', 0):.2f}/{g('blink_max', 0):.2f}", (0, 255, 255)),
+            (f"jaw {g('jaw', 0):.2f} ({g('z_jaw', 0):+.1f}s)   wide {g('eye_wide', 0):.2f} ({g('z_eye_wide', 0):+.1f}s)   "
+             f"frown {g('frown', 0):.2f}   sad {g('z_sad', 0):+.1f}s/{Z['sad']:.0f}", (0, 255, 255)),
+            cal_line,
+            ("keys: q quit  d hud  c recalibrate  1 happy 2 angry 3 sleepy 4 surprised 5 sad 6 wink", (0, 255, 0)),
+        ]
+    else:
+        status_line = (
+            f"MODE: Machine Learning  [Pred: {g('ml', '-')}  Conf: {g('conf', '-')}]"
+            if "ml" in d else
+            (f"jaw {g('jaw', 0):.2f} = {g('z_jaw', 0):+.1f}s/{Z['jaw_open']:.0f}   "
+             f"squint {g('squint', 0):.2f} = {g('z_squint', 0):+.1f}s/{Z['squint']:.0f}   "
+             f"tongue {g('tongue', 0):.2f}   turn {g('turn', 0):.2f}   gesture {g('gesture', 0):.3f}")
+        )
+        lines = [
+            (f"showing: {shown or '-'}   raw: {raw or '-'}   hands: {g('hands', 0)}"
+             f"   elbows up: {'Y' if g('elbows_up') else 'n'}", (0, 255, 0)),
+            (status_line, (0, 255, 255) if "ml" in d else (0, 255, 0)),
+            (f"disgust {g('z_disgust', 0):+.1f}s/{Z['disgust']:.0f} = 2x sneer {g('z_sneer', 0):+.1f} "
+             f"+ brow {g('z_brow', 0):+.1f} + frown {g('z_frown', 0):+.1f} + lip {g('z_lip', 0):+.1f}", (0, 255, 0)),
+            cal_line,
+            ("keys: q quit  d hud  c recalibrate  1-9 0 - = [ ] test poses", (0, 255, 0)),
+        ]
     for i, (t, colour) in enumerate(lines):
         y = 24 + 22 * i
         cv2.putText(img, t, (10, y), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 0, 0), 3)
@@ -606,6 +680,7 @@ def draw_hud(img, shown, raw, d, face, hands, body, base):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--camera", type=int, default=0, help="webcam index (try 1 if 0 is your iPhone)")
+    ap.add_argument("--memes", action="store_true", help="use the original 14 meme/gesture poses instead of emotion mode")
     ap.add_argument("--use-ml", action="store_true", help="use trained Machine Learning model instead of heuristic rules")
     ap.add_argument("--calibrate", action="store_true", help="learn your neutral face, save it, and exit")
     ap.add_argument("--no-calibration", action="store_true", help="ignore calibration.json; use the generic baseline")
@@ -614,6 +689,10 @@ def main():
     ap.add_argument("--size", default="1280x720", help="capture size, e.g. 1280x720 or 640x480 (lower = faster)")
     ap.add_argument("--no-flip", action="store_true", help="don't mirror the image")
     args = ap.parse_args()
+
+    emotion_mode = not (args.memes or args.use_ml)
+    active_poses = EMOTION_POSES if emotion_mode else POSES
+    active_keys = TEST_KEYS[:len(active_poses)]
 
     calib_path = os.path.join(HERE, CALIB_FILE)
     base = Baseline() if args.no_calibration else Baseline.load(calib_path)
@@ -644,7 +723,11 @@ def main():
     print(f"Camera {args.camera}: {W}x{H}")
 
     clock = Clock()
-    window = "it's giving v2  (q quit, d HUD, c recalibrate, 1-9 0 - = [ ] test)"
+    window = (
+        "lab_camera v2 - emotion mode  (q quit, d HUD, c recalibrate, 1-6 test emotions)"
+        if emotion_mode else
+        "it's giving v2  (q quit, d HUD, c recalibrate, 1-9 0 - = [ ] test)"
+    )
 
     if args.calibrate:
         face_det = vision.FaceLandmarker.create_from_options(vision.FaceLandmarkerOptions(
@@ -663,7 +746,7 @@ def main():
         return
 
     print("Assets:")
-    assets = {pose: load_asset(pose) for pose in POSES}
+    assets = {pose: load_asset(pose) for pose in active_poses}
 
     vcam = None
     if not args.no_vcam:
@@ -674,10 +757,16 @@ def main():
         except Exception as e:
             print(f"Virtual camera unavailable ({e}). Preview-only.")
 
-    face_det, hand_det, pose_det = build_detectors(model_paths)
+    if emotion_mode:
+        face_det = vision.FaceLandmarker.create_from_options(vision.FaceLandmarkerOptions(
+            base_options=mp_tasks.BaseOptions(model_asset_path=model_paths["face_landmarker.task"]),
+            running_mode=vision.RunningMode.VIDEO, num_faces=1, output_face_blendshapes=True))
+        hand_det = pose_det = None
+    else:
+        face_det, hand_det, pose_det = build_detectors(model_paths)
     motion = Motion()
     shown, hold, show_hud = None, 0, True
-    arm = {p: 0 for p in POSES}
+    arm = {p: 0 for p in active_poses}
     shown_since = 0.0
     forced, forced_until = None, 0.0
     sm_center, sm_h = np.array([W / 2, H / 2], np.float32), H * 0.45
@@ -694,7 +783,10 @@ def main():
         else:
             print(f"Warning: ML model not found at {ml_path}. Falling back to rule-based decide().")
 
-    print("Running. Focus the preview window: q quit, d HUD, c recalibrate, 1-9 0 - = [ ] test a pose")
+    if emotion_mode:
+        print("Running [emotion mode]. Focus the preview window: q quit, d HUD, c recalibrate, 1-6 test emotions")
+    else:
+        print("Running. Focus the preview window: q quit, d HUD, c recalibrate, 1-9 0 - = [ ] test a pose")
 
     try:
         while True:
@@ -711,28 +803,32 @@ def main():
             ts = clock.next()
             mp_img = mp.Image(image_format=mp.ImageFormat.SRGB, data=cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
             fr = face_det.detect_for_video(mp_img, ts)
-            hr = hand_det.detect_for_video(mp_img, ts)
-            pr = pose_det.detect_for_video(mp_img, ts)
             face = Face(fr.face_landmarks[0], fr.face_blendshapes[0] if fr.face_blendshapes else None, W, H) \
                 if fr.face_landmarks else None
-            hands = [Hand(h, W, H) for h in hr.hand_landmarks]
-            body = Body(pr.pose_landmarks[0], W, H) if pr.pose_landmarks else None
-
             m = measure(face, base) if face is not None else {}
-            tongue = tongue_score(frame, face, hands,
-                                  over("tongue_jaw", m, "z_jaw", "jaw")) if face is not None else 0.0
-            gesture = motion.update(hands, face)
 
-            if ml_model is not None:
-                from feature_extractor import extract_features
-                feat = extract_features(face, hands, body, tongue, gesture).reshape(1, -1)
-                pred_pose = ml_model.predict(feat)[0]
-                probs = ml_model.predict_proba(feat)[0]
-                conf = float(np.max(probs))
-                raw = None if (pred_pose == "neutral" or conf < 0.60) else pred_pose
-                dbg = {"ml": pred_pose, "conf": f"{conf * 100:.0f}%"}
+            if emotion_mode:
+                hands, body, tongue, gesture = [], None, 0.0, 0.0
+                raw, dbg = decide_emotion(face, m)
             else:
-                raw, dbg = decide(face, hands, body, tongue, gesture, m)
+                hr = hand_det.detect_for_video(mp_img, ts)
+                pr = pose_det.detect_for_video(mp_img, ts)
+                hands = [Hand(h, W, H) for h in hr.hand_landmarks]
+                body = Body(pr.pose_landmarks[0], W, H) if pr.pose_landmarks else None
+                tongue = tongue_score(frame, face, hands,
+                                      over("tongue_jaw", m, "z_jaw", "jaw")) if face is not None else 0.0
+                gesture = motion.update(hands, face)
+
+                if ml_model is not None:
+                    from feature_extractor import extract_features
+                    feat = extract_features(face, hands, body, tongue, gesture).reshape(1, -1)
+                    pred_pose = ml_model.predict(feat)[0]
+                    probs = ml_model.predict_proba(feat)[0]
+                    conf = float(np.max(probs))
+                    raw = None if (pred_pose == "neutral" or conf < 0.60) else pred_pose
+                    dbg = {"ml": pred_pose, "conf": f"{conf * 100:.0f}%"}
+                else:
+                    raw, dbg = decide(face, hands, body, tongue, gesture, m)
 
             # pt: adaptive online calibration: gently learn neutral face in background
             if raw is None and face is not None:
@@ -741,7 +837,7 @@ def main():
                 base.save(calib_path)
 
             fired = None
-            for p in POSES:
+            for p in active_poses:
                 arm[p] = arm[p] + 1 if raw == p else 0
                 if raw == p and arm[p] >= ARM.get(p, 3):
                     fired = p
@@ -790,17 +886,19 @@ def main():
                     base.save(calib_path)
                     print(f"Saved {CALIB_FILE}.")
                 motion, shown, hold = Motion(), None, 0
-                arm = {p: 0 for p in POSES}
-            elif 0 < key < 256 and chr(key) in TEST_KEYS:
-                forced, forced_until = POSES[TEST_KEYS.index(chr(key))], now + 2.0
+                arm = {p: 0 for p in active_poses}
+            elif 0 < key < 256 and chr(key) in active_keys:
+                forced, forced_until = active_poses[active_keys.index(chr(key))], now + 2.0
     finally:
         if getattr(base, "dirty", False):
             base.save(calib_path)
             print(f"Auto-saved adaptive baseline to {CALIB_FILE} ({base.samples} samples).")
         cap.release()
         face_det.close()
-        hand_det.close()
-        pose_det.close()
+        if hand_det is not None:
+            hand_det.close()
+        if pose_det is not None:
+            pose_det.close()
         if vcam:
             vcam.close()
         cv2.destroyAllWindows()
